@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Callable, Optional
 
+from . import local_stats as local_stats_mod
 from .cache import Cache
+from .local_stats import LocalStats
 from .models import ProviderError, ProviderResult
 
 TTL_SECONDS = 20
@@ -58,3 +60,30 @@ def collect_provider(provider, cache: Cache, now: datetime, ttl: int = TTL_SECON
             debug(f"{provider.id}: falling back to cached snapshot ({message})")
         return _result(provider, snapshot=cached)
     return _result(provider, error=message)
+
+
+def collect_local_stats(
+    cache: Cache,
+    now: datetime,
+    ttl: int = TTL_SECONDS,
+    debug: DebugLog = None,
+) -> LocalStats:
+    cached = cache.load_local_stats()
+    if cached is not None:
+        age = (now - cached.generated_at).total_seconds()
+        if -300 <= age <= ttl:
+            return cached
+
+    try:
+        stats = local_stats_mod.collect_local_stats(now=now, debug=debug)
+        cache.save_local_stats(stats)
+        return stats
+    except Exception as exc:  # pragma: no cover - defensive guard
+        if debug:
+            debug(f"local_stats: unexpected {type(exc).__name__}: {exc}")
+    if cached is not None:
+        cached.warnings.append(
+            f"本地 Token 统计更新失败，显示 {cached.generated_at.astimezone().strftime('%H:%M')} 的缓存数据"
+        )
+        return cached
+    return LocalStats(generated_at=now, warnings=["本地 Token 统计读取失败"])

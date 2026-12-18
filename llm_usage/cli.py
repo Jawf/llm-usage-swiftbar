@@ -13,7 +13,7 @@ from .cache import Cache
 from .config import DEFAULT_INTERVAL, INTERVALS, load_config, set_title_mode
 from .providers import get_providers
 from .render import render
-from .service import collect_provider
+from .service import collect_local_stats, collect_provider
 
 INTERVAL_PATTERN = re.compile(r"\.(\d+[smhd])\.sh$")
 
@@ -54,6 +54,7 @@ def main(argv: List[str]) -> int:
     interval = detect_interval(launcher)
     cache = Cache()
     results = [collect_provider(provider, cache, now, debug=_debug) for provider in get_providers()]
+    local_stats = collect_local_stats(cache, now, debug=_debug)
 
     if "--json" in argv:
         payload = []
@@ -66,11 +67,24 @@ def main(argv: List[str]) -> int:
                     "snapshot": result.snapshot.to_dict() if result.snapshot else None,
                 }
             )
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"providers": payload, "local_stats": local_stats.to_dict()},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
     try:
-        output = render(results, config=config, launcher=launcher, interval=interval, now=now)
+        output = render(
+            results,
+            config=config,
+            launcher=launcher,
+            interval=interval,
+            now=now,
+            local_stats=local_stats,
+        )
     except Exception as exc:
         _debug(f"render failed: {type(exc).__name__}: {exc}")
         output = ":bolt.fill: LLM --\n---\n菜单渲染失败，请点击“立即刷新”重试\n立即刷新 | refresh=true\n"

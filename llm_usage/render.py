@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import DEFAULT_TITLE_MODE, INTERVALS, TITLE_MODES
+from .local_stats import LocalStats
 from .models import ProviderResult, QuotaWindow, UsageSnapshot
-from .pngbar import bar_images_b64, severity_for
+from .pngbar import bar_images_b64, chart_images_b64, severity_for
 
 BAR_WIDTH = 600
 BAR_HEIGHT = 20
+CHART_WIDTH = 600
+CHART_HEIGHT = 190
 
 ACCENT = "#6C7FA8,#A8B8D8"
 SECONDARY = "#727C88,#9BA6B5"
@@ -332,6 +335,105 @@ def _provider_block(result: ProviderResult, now: datetime) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Local token usage block
+# ---------------------------------------------------------------------------
+
+
+def _daily_chart_data(
+    stats: LocalStats,
+) -> Optional[Tuple[str, List[str], Dict[str, List[float]]]]:
+    if not stats.daily:
+        return None
+    end = stats.generated_at.astimezone().date()
+    days = [end - timedelta(days=offset) for offset in range(13, -1, -1)]
+    day_keys = {day.isoformat() for day in days}
+    names: Dict[str, str] = {}
+    totals: Dict[Tuple[str, str], int] = {}
+    for entry in stats.daily:
+        if entry.date not in day_keys:
+            continue
+        names.setdefault(entry.source_id, entry.source_name or entry.source_id)
+        key = (entry.source_id, entry.date)
+        totals[key] = totals.get(key, 0) + max(0, entry.total)
+    if not names or not any(totals.values()):
+        return None
+    preferred = [source for source in ("qodercn-local", "claude-code") if source in names]
+    ordered = preferred + sorted(source for source in names if source not in preferred)
+    labels = [day.strftime("%d") for day in days]
+    series: Dict[str, List[float]] = {}
+    legend_parts: List[str] = []
+    for source_id in ordered:
+        series[source_id] = [
+            float(totals.get((source_id, day.isoformat()), 0)) for day in days
+        ]
+        if source_id == "qodercn-local":
+            color_name = "青绿"
+        elif source_id == "claude-code":
+            color_name = "杏橘"
+        else:
+            color_name = "彩色"
+        legend_parts.append(f"{color_name} {names[source_id]}")
+    caption = f"近14天每日 Token（{' · '.join(legend_parts)}，左旧右新）"
+    return caption, labels, series
+
+
+def _local_stats_block(stats: LocalStats) -> List[str]:
+    if not stats.models and not stats.warnings:
+        return []
+    out: List[str] = [
+        line("**本地 Token 用量**", md=True, size=15, sfimage="chart.bar.fill", sfcolor=ACCENT, sfsize=13)
+    ]
+    chart = _daily_chart_data(stats)
+    if chart is not None:
+        caption, labels, series = chart
+        out.append(line(caption, size=12, color=SECONDARY))
+        light_b64, dark_b64 = chart_images_b64(labels, series, CHART_WIDTH, CHART_HEIGHT)
+        out.append(
+            line(
+                "",
+                image=f"{light_b64},{dark_b64}",
+                width=CHART_WIDTH // 2,
+                height=CHART_HEIGHT // 2,
+            )
+        )
+    for usage in stats.models:
+        biweek = usage.window("14d")
+        badge = f"近14天 {_fmt_compact(biweek.total)}" if biweek.total > 0 else None
+        out.append(line(f"{usage.model} · {usage.source_name}", size=13, badge=badge))
+
+        parts: List[str] = []
+        unit = "轮" if usage.source_id == "qodercn-local" else "条响应"
+        for key, label in (("today", "今日"), ("7d", "近7天"), ("14d", "近14天")):
+            totals = usage.window(key)
+            value = _fmt_compact(totals.total) if totals.total > 0 else "--"
+            part = f"{label} {value}"
+            if key == "14d" and totals.count > 0:
+                part += f"（{totals.count:,} {unit}）"
+            parts.append(part)
+        out.append(line(" · ".join(parts), size=12, color=SECONDARY))
+
+        if biweek.has_breakdown and biweek.total > 0:
+            out.append(
+                line(
+                    f"近14天：输入 {_fmt_compact(biweek.input)} · 输出 {_fmt_compact(biweek.output)} · 缓存 {_fmt_compact(biweek.cache)}",
+                    size=12,
+                    color=SECONDARY,
+                )
+            )
+    for warning in stats.warnings:
+        out.append(
+            line(
+                warning,
+                size=12,
+                color=WARN,
+                sfimage="exclamationmark.triangle.fill",
+                sfsize=11,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Controls footer
 # ---------------------------------------------------------------------------
 
@@ -381,6 +483,7 @@ def render(
     launcher: str = "",
     interval: str = "1m",
     now: Optional[datetime] = None,
+    local_stats: Optional[LocalStats] = None,
 ) -> str:
     config = config or {}
     now = (now or datetime.now()).astimezone()
@@ -395,7 +498,12 @@ def render(
         if index > 0:
             body.append("---")
         body.extend(_provider_block(result, now))
-    if results:
+    local_block = _local_stats_block(local_stats) if local_stats is not None else []
+    if local_block:
+        if results:
+            body.append("---")
+        body.extend(local_block)
+    if results or local_block:
         body.append("---")
     body.extend(_footer(launcher, interval, config))
     return "\n".join([header, "---"] + body) + "\n"
